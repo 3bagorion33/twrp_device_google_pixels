@@ -27,7 +27,7 @@
  #include <openssl/rand.h>
  
  #include <dirent.h>
-@@ -240,6 +247,55 @@
+@@ -200,6 +207,55 @@
  	return true;
  }
  
@@ -83,7 +83,7 @@
  // Crappy functions for debugging, please ignore unless you need to debug
  // void output_hex(const std::string& in) {
  // 	const char *buf = in.data();
-@@ -432,9 +488,14 @@
+@@ -392,9 +448,14 @@
  		const unsigned char* byteptr = (const unsigned char*)weaver_data.data();
  		wd->version = *byteptr;
  		// printf("weaver version %i\n", wd->version);
@@ -101,7 +101,7 @@
  		// printf("weaver slot %i\n", wd->slot);
  	}
  	return found_file;
-@@ -446,7 +507,7 @@
+@@ -406,7 +467,7 @@
   * the keystore is not always ready when TWRP boots */
  android::sp<IBinder> getKeystoreBinder() {
  	android::sp<IServiceManager> sm = android::defaultServiceManager();
@@ -110,7 +110,7 @@
  }
  
  android::sp<IBinder> getKeystoreBinderRetry() {
-@@ -467,6 +528,7 @@
+@@ -427,6 +488,7 @@
  #define SYNTHETIC_PASSWORD_VERSION_V1 1
  #define SYNTHETIC_PASSWORD_VERSION_V2 2
  #define SYNTHETIC_PASSWORD_VERSION_V3 3
@@ -118,7 +118,7 @@
  #define SYNTHETIC_PASSWORD_PASSWORD_BASED 0
  #define SYNTHETIC_PASSWORD_KEY_PREFIX "USRSKEY_synthetic_password_"
  #define USR_PRIVATE_KEY_PREFIX "USRPKEY_synthetic_password_"
-@@ -519,7 +581,8 @@
+@@ -479,7 +541,8 @@
  			return disk_decryption_secret_key;
  		unsigned char* byteptr = (unsigned char*)spblob_data.data();
  		if (*byteptr != SYNTHETIC_PASSWORD_VERSION_V2 && *byteptr != SYNTHETIC_PASSWORD_VERSION_V1
@@ -128,7 +128,7 @@
  			printf("Unsupported synthetic password version %i\n", *byteptr);
  			return disk_decryption_secret_key;
  		}
-@@ -531,8 +594,12 @@
+@@ -491,8 +554,12 @@
  		}
  		byteptr++; // Now we're pointing to the blob data itself
  		if (*synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V2
@@ -143,7 +143,7 @@
  			/* Version 2 / 3 of the spblob is basically the same as version 1, but the order of getting the intermediate key and disk decryption key have been flip-flopped
  			* as seen in https://android.googlesource.com/platform/frameworks/base/+/5025791ac6d1538224e19189397de8d71dcb1a12
  			*/
-@@ -633,15 +700,144 @@
+@@ -593,15 +660,144 @@
  			EVP_DecryptUpdate(d_ctx, secret_key, &actual_size, intermediate_cipher_text, cipher_size);
  			unsigned char tag[AES_BLOCK_SIZE];
  			EVP_CIPHER_CTX_ctrl(d_ctx, EVP_CTRL_GCM_SET_TAG, 16, tag);
@@ -293,7 +293,7 @@
  				// V3 uses SP800 instead of SHA512
  				disk_decryption_secret_key = PersonalizedHashSP800(PERSONALIZATION_FBE_KEY, PERSONALISATION_CONTEXT, (const char*)secret_key, secret_key_real_size);
  			} else {
-@@ -669,7 +865,7 @@
+@@ -629,7 +825,7 @@
  }
  
  bool Is_Weaver(const std::string& spblob_path, const std::string& handle_str) {
@@ -302,7 +302,7 @@
  	struct stat st;
  	std::vector<std::string> weaver_file_paths = {
  		spblob_path + handle_str + ".weaver",
-@@ -678,10 +874,12 @@
+@@ -638,10 +834,12 @@
  	};
      for (auto& weaver_file : weaver_file_paths) {
  		if (stat(weaver_file.c_str(), &st) == 0) {
@@ -315,7 +315,7 @@
  	return false;
  }
  
-@@ -792,9 +990,18 @@
+@@ -752,9 +950,18 @@
  		// Send the slot from the .weaver file, the computed weaver key, and get the escrowed key data
  		std::vector<uint8_t> weaver_payload;
  		// TODO: we should return more information about the status including time delays before the next retry
@@ -336,7 +336,7 @@
  		}
  		// printf("weaver payload: "); output_hex(&weaver_payload); printf("\n");
  		// Done with weaverVerify
-@@ -931,7 +1138,7 @@
+@@ -891,7 +1098,7 @@
  					authToken.authenticatorType = static_cast<HardwareAuthenticatorType>(
  							betoh32(hwAuthToken->authenticator_type));
  					authToken.mac.assign(&hwAuthToken->hmac[0], &hwAuthToken->hmac[32]);
@@ -345,7 +345,7 @@
  					::ndk::SpAIBinder binder(authzAIBinder);
  					auto service = aidl::android::security::authorization::IKeystoreAuthorization::fromBinder(binder);
  					if (service == NULL) {
-@@ -955,13 +1162,289 @@
+@@ -915,13 +1122,289 @@
  	}
  
  	if (!Decrypt_CE_storage(user_id, secret)) {
