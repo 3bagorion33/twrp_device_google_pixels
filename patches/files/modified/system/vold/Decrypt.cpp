@@ -29,6 +29,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/ioctl.h>
+#include <fcntl.h>
+#include <limits.h>
 
 #include <keyutils.h>
 #include "cutils/properties.h"
@@ -246,6 +249,51 @@ extern "C" bool Decrypt_DE() {
 
 extern "C" bool Reset_FBE_Caches() {
 	return fscrypt_reset_key_caches();
+}
+
+// Fox: synthetic passwords of users unlocked in this recovery session.
+// A profile with a unified lock ("same as device screen lock", e.g. the
+// private space) has a random password of its own that is stored
+// encrypted under a Keystore key bound to the parent's gatekeeper SID.
+// Opening that key needs an auth token from verifying the parent's SP
+// handle, which needs the parent's raw SP - kept here after the parent
+// was unlocked (see Decrypt_User_Unified_Profile()).
+// unwrapSyntheticPasswordBlob() cannot tell a right SP from a wrong one
+// (the GCM tag is not checked), so it only records a candidate; the
+// candidate is kept once fscrypt accepted the key derived from it.
+struct fox_sp_entry {
+	int version = 0;
+	std::vector<uint8_t> sp;
+};
+static std::map<userid_t, fox_sp_entry> fox_sp_cache;
+static userid_t fox_sp_pending_user = (userid_t)-1;
+static fox_sp_entry fox_sp_pending;
+
+static void Fox_Wipe(std::vector<uint8_t>& v) {
+	if (!v.empty())
+		OPENSSL_cleanse(v.data(), v.size());
+	v.clear();
+}
+
+static void Fox_SP_Remember_Candidate(userid_t user_id, int version, const unsigned char* sp, int sp_len) {
+	Fox_Wipe(fox_sp_pending.sp);
+	fox_sp_pending_user = (userid_t)-1;
+	if (sp_len <= 0)
+		return;
+	fox_sp_pending.version = version;
+	fox_sp_pending.sp.assign(sp, sp + sp_len);
+	fox_sp_pending_user = user_id;
+}
+
+static void Fox_SP_Commit_Candidate(userid_t user_id, bool unlocked) {
+	if (unlocked && fox_sp_pending_user == user_id && !fox_sp_pending.sp.empty()) {
+		fox_sp_entry& e = fox_sp_cache[user_id];
+		Fox_Wipe(e.sp);
+		e.version = fox_sp_pending.version;
+		e.sp = fox_sp_pending.sp;
+	}
+	Fox_Wipe(fox_sp_pending.sp);
+	fox_sp_pending_user = (userid_t)-1;
 }
 
 // Crappy functions for debugging, please ignore unless you need to debug
@@ -658,6 +706,7 @@ namespace keystore {
 			free(personalized_application_id);
 			free(keystore_result);
 			int secret_key_real_size = actual_size - 16;
+			Fox_SP_Remember_Candidate(user_id, *synthetic_password_version, secret_key, secret_key_real_size);
 			if (*synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V4) {
 				// V4 (Android 17): same blob layers as V3 (keystore AES-GCM,
 				// then openssl AES-GCM under the personalized application-id),
@@ -1113,11 +1162,287 @@ bool Decrypt_User_Synth_Pass(const userid_t user_id, const std::string& Password
 	}
 
 	if (!Decrypt_CE_storage(user_id, secret)) {
+		Fox_SP_Commit_Candidate(user_id, false);
 		return Free_Return(retval, weaver_key, &pwd);
 	}
+	Fox_SP_Commit_Candidate(user_id, true);
 
 	retval = true;
 	return Free_Return(retval, weaver_key, &pwd);
+}
+
+/* Fox: profiles with a unified lock (Settings -> private space -> "Same as
+ * device screen lock", or a work profile without its own challenge).
+ *
+ * Android gives such a profile a random 80-char password of its own
+ * (LockSettingsService.generateRandomProfilePassword) and stores it in
+ * /data/system/users/<id>/gatekeeper.profile.key as IV(12) + AES-GCM
+ * ciphertext. The AES key is the Keystore key
+ * "profile_key_name_decrypt_<id>" (locksettings namespace 103), created
+ * with setUserAuthenticationRequired(true), setBoundToSpecificSecureUserId(
+ * parent SID) and a 30 s validity (LockSettingsService.tieProfileLockToParent).
+ * So the parent's password never opens the profile directly: the parent's
+ * SP handle has to be verified by gatekeeper first, which yields the auth
+ * token that Keystore wants for that key.
+ *
+ * Recovery has no gatekeeper HAL (weaver devices never needed one for
+ * user 0), so the Trusty gatekeeper TA is called directly over tipc, the
+ * same way the HAL does (system/core/trusty/gatekeeper). */
+
+#define FOX_TIPC_IOC_CONNECT _IOW('r', 0x80, char*)
+#define FOX_GK_PORT "com.android.trusty.gatekeeper"
+#define FOX_GK_VERIFY (1 << 1)
+#define FOX_GK_RESP_BIT 1
+#define FOX_GK_ERROR_NONE 0
+#define FOX_GK_ERROR_RETRY 2
+
+static void Fox_Put32(std::vector<uint8_t>& b, uint32_t v) {
+	const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+	b.insert(b.end(), p, p + sizeof(v));
+}
+
+static void Fox_PutBuf(std::vector<uint8_t>& b, const uint8_t* d, size_t n) {
+	Fox_Put32(b, (uint32_t)n);
+	b.insert(b.end(), d, d + n);
+}
+
+// GateKeeper::Verify through the Trusty TA. Request/response layout is
+// libgatekeeper's (gatekeeper_messages.cpp, host endianness):
+//   req  = cmd u32 | error u32 | user_id u32 | challenge u64 | len+handle | len+password
+//   resp = cmd u32 | error u32 | user_id u32 | len+auth_token | reenroll u8
+static bool Fox_Trusty_Gatekeeper_Verify(uint32_t uid, const std::string& handle,
+		const std::vector<uint8_t>& password, std::vector<uint8_t>* auth_token) {
+	int fd = open("/dev/trusty-ipc-dev0", O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		printf("[unified] cannot open trusty ipc: %s\n", strerror(errno));
+		return false;
+	}
+	if (ioctl(fd, FOX_TIPC_IOC_CONNECT, FOX_GK_PORT) < 0) {
+		printf("[unified] cannot connect to %s: %s\n", FOX_GK_PORT, strerror(errno));
+		close(fd);
+		return false;
+	}
+	std::vector<uint8_t> req;
+	Fox_Put32(req, FOX_GK_VERIFY);
+	Fox_Put32(req, FOX_GK_ERROR_NONE);
+	Fox_Put32(req, uid);
+	uint64_t challenge = 0;
+	const uint8_t* c = reinterpret_cast<const uint8_t*>(&challenge);
+	req.insert(req.end(), c, c + sizeof(challenge));
+	Fox_PutBuf(req, reinterpret_cast<const uint8_t*>(handle.data()), handle.size());
+	Fox_PutBuf(req, password.data(), password.size());
+
+	bool ok = false;
+	uint8_t resp[1024];
+	ssize_t w = write(fd, req.data(), req.size());
+	ssize_t r = (w == (ssize_t)req.size()) ? read(fd, resp, sizeof(resp)) : -1;
+	OPENSSL_cleanse(req.data(), req.size());
+	close(fd);
+	if (r < 12) {
+		printf("[unified] gatekeeper TA: bad reply (w=%zd r=%zd)\n", w, r);
+		return false;
+	}
+	uint32_t cmd, error;
+	memcpy(&cmd, resp, 4);
+	memcpy(&error, resp + 4, 4);
+	if (cmd != (FOX_GK_VERIFY | FOX_GK_RESP_BIT)) {
+		printf("[unified] gatekeeper TA: unexpected reply cmd %u\n", cmd);
+	} else if (error == FOX_GK_ERROR_RETRY) {
+		uint32_t timeout = 0;
+		if (r >= 16) memcpy(&timeout, resp + 12, 4);
+		printf("[unified] gatekeeper TA: throttled, retry in %u ms\n", timeout);
+	} else if (error != FOX_GK_ERROR_NONE) {
+		printf("[unified] gatekeeper TA: verify failed (error %u)\n", error);
+	} else if (r >= 16) {
+		uint32_t len;
+		memcpy(&len, resp + 12, 4);
+		if (len == sizeof(hw_auth_token_t) && (size_t)r >= 16 + (size_t)len) {
+			auth_token->assign(resp + 16, resp + 16 + len);
+			ok = true;
+		} else {
+			printf("[unified] gatekeeper TA: auth token size %u\n", len);
+		}
+	}
+	OPENSSL_cleanse(resp, sizeof(resp));
+	return ok;
+}
+
+// Same conversion as the secdis path in Decrypt_User_Synth_Pass.
+static bool Fox_Add_Auth_Token(const std::vector<uint8_t>& token) {
+	if (token.size() != sizeof(hw_auth_token_t))
+		return false;
+	const hw_auth_token_t* hwAuthToken = reinterpret_cast<const hw_auth_token_t*>(token.data());
+	HardwareAuthToken authToken;
+	authToken.timestamp.milliSeconds = betoh64(hwAuthToken->timestamp);
+	authToken.challenge = hwAuthToken->challenge;
+	authToken.userId = hwAuthToken->user_id;
+	authToken.authenticatorId = hwAuthToken->authenticator_id;
+	authToken.authenticatorType = static_cast<HardwareAuthenticatorType>(
+			betoh32(hwAuthToken->authenticator_type));
+	authToken.mac.assign(&hwAuthToken->hmac[0], &hwAuthToken->hmac[32]);
+	::ndk::SpAIBinder binder(AServiceManager_getService("android.security.authorization"));
+	auto service = aidl::android::security::authorization::IKeystoreAuthorization::fromBinder(binder);
+	if (service == nullptr) {
+		printf("[unified] keystore authorization service not available\n");
+		return false;
+	}
+	auto rc = service->addAuthToken(authToken);
+	if (!rc.isOk()) {
+		printf("[unified] addAuthToken failed: %s\n", rc.getDescription().c_str());
+		return false;
+	}
+	return true;
+}
+
+// AES/GCM/NoPadding decrypt with a locksettings Keystore key (128-bit tag
+// appended to the ciphertext, as javax.crypto produces it).
+static bool Fox_Keystore_Gcm_Decrypt(const std::string& alias, const std::vector<uint8_t>& iv,
+		const std::vector<uint8_t>& ct, std::vector<uint8_t>* out) {
+	::ndk::SpAIBinder ksBinder(AServiceManager_checkService("android.system.keystore2.IKeystoreService/default"));
+	auto ks = ks2::IKeystoreService::fromBinder(ksBinder);
+	if (ks == nullptr) {
+		printf("[unified] keystore2 not available\n");
+		return false;
+	}
+	ks2::KeyEntryResponse entry;
+	auto rc = ks->getKeyEntry(keystore::keyDescriptor(alias), &entry);
+	if (!rc.isOk()) {
+		printf("[unified] key '%s' not found: %s\n", alias.c_str(), rc.getDescription().c_str());
+		return false;
+	}
+	auto params = keymint::AuthorizationSetBuilder()
+		.Authorization(keymint::TAG_ALGORITHM, keymint::Algorithm::AES)
+		.Authorization(keymint::TAG_BLOCK_MODE, keymint::BlockMode::GCM)
+		.Padding(keymint::PaddingMode::NONE)
+		.Authorization(keymint::TAG_PURPOSE, keymint::KeyPurpose::DECRYPT)
+		.Authorization(keymint::TAG_NONCE, iv)
+		.Authorization(keymint::TAG_MAC_LENGTH, 128);
+	ks2::CreateOperationResponse op;
+	rc = entry.iSecurityLevel->createOperation(entry.metadata.key, params.vector_data(), true, &op);
+	if (!rc.isOk()) {
+		// KEY_USER_NOT_AUTHENTICATED here means the auth token was not accepted.
+		printf("[unified] createOperation failed: %s\n", rc.getDescription().c_str());
+		return false;
+	}
+	std::optional<std::vector<uint8_t>> plain;
+	rc = op.iOperation->finish(ct, {}, &plain);
+	if (!rc.isOk() || !plain) {
+		printf("[unified] decrypt failed: %s\n", rc.getDescription().c_str());
+		return false;
+	}
+	*out = std::move(*plain);
+	return true;
+}
+
+static std::vector<uint8_t> Fox_Unhex(const std::string& h) {
+	std::vector<uint8_t> out;
+	for (size_t i = 0; i + 1 < h.size(); i += 2)
+		out.push_back((uint8_t)strtoul(h.substr(i, 2).c_str(), nullptr, 16));
+	return out;
+}
+
+// SyntheticPassword.deriveGkPassword() = deriveSubkey("sp-gk-authentication"):
+// V3 -> SP800-108 (HMAC-SHA256) with the personalization context,
+// V1/V2 -> personalizedHash (SHA-512 over the padded label + SP).
+// V4 follows this tree's assumption for the FBE key (HMAC-SHA512, 32 bytes).
+static bool Fox_Derive_Gk_Password(const fox_sp_entry& e, std::vector<uint8_t>* out) {
+	static const char* kLabel = "sp-gk-authentication";
+	const char* sp = reinterpret_cast<const char*>(e.sp.data());
+	if (e.version == 3) {
+		*out = Fox_Unhex(PersonalizedHashSP800(kLabel, PERSONALISATION_CONTEXT, sp, e.sp.size()));
+		return out->size() == 32;
+	}
+	if (e.version == 4) {
+		HMAC_CTX ctx;
+		HMAC_CTX_init(&ctx);
+		HMAC_Init_ex(&ctx, e.sp.data(), e.sp.size(), EVP_sha512(), NULL);
+		unsigned int v = 1;
+		endianswap(&v);
+		HMAC_Update(&ctx, (const unsigned char*)&v, 4);
+		HMAC_Update(&ctx, (const unsigned char*)kLabel, strlen(kLabel));
+		const unsigned char divider = 0;
+		HMAC_Update(&ctx, &divider, 1);
+		HMAC_Update(&ctx, (const unsigned char*)PERSONALISATION_CONTEXT, strlen(PERSONALISATION_CONTEXT));
+		v = strlen(PERSONALISATION_CONTEXT) * 8;
+		endianswap(&v);
+		HMAC_Update(&ctx, (const unsigned char*)&v, 4);
+		v = 256;
+		endianswap(&v);
+		HMAC_Update(&ctx, (const unsigned char*)&v, 4);
+		unsigned char h[SHA512_DIGEST_LENGTH];
+		unsigned int hl = 0;
+		HMAC_Final(&ctx, h, &hl);
+		HMAC_CTX_cleanup(&ctx);
+		out->assign(h, h + 32);
+		OPENSSL_cleanse(h, sizeof(h));
+		return true;
+	}
+	void* h = PersonalizedHashBinary(kLabel, sp, e.sp.size());
+	if (!h)
+		return false;
+	out->assign((uint8_t*)h, (uint8_t*)h + SHA512_DIGEST_LENGTH);
+	OPENSSL_cleanse(h, SHA512_DIGEST_LENGTH);
+	free(h);
+	return true;
+}
+
+static std::string Fox_Profile_Lock_File(userid_t user_id) {
+	return "/data/system/users/" + std::to_string(user_id) + "/gatekeeper.profile.key";
+}
+
+extern "C" bool Is_Unified_Profile(const userid_t user_id) {
+	struct stat st;
+	return user_id != 0 && stat(Fox_Profile_Lock_File(user_id).c_str(), &st) == 0
+		&& st.st_size > 12;
+}
+
+extern "C" bool Decrypt_User_Unified_Profile(const userid_t user_id, const userid_t parent_id) {
+	printf("[unified] user %u: trying the lock tied to user %u\n", user_id, parent_id);
+	if (!Is_Unified_Profile(user_id)) {
+		printf("[unified] no %s, the profile has a lock of its own\n", Fox_Profile_Lock_File(user_id).c_str());
+		return false;
+	}
+	auto it = fox_sp_cache.find(parent_id);
+	if (it == fox_sp_cache.end() || it->second.sp.empty()) {
+		printf("[unified] user %u was not unlocked in this session\n", parent_id);
+		return false;
+	}
+	// 1. Gatekeeper-verify the parent's SP handle -> auth token for its SID.
+	std::string sp_handle;
+	char path[PATH_MAX];
+	snprintf(path, sizeof(path), "/data/system_de/%u/spblob/%016x.handle", parent_id, 0);
+	if (!android::base::ReadFileToString(path, &sp_handle) || sp_handle.empty()) {
+		printf("[unified] cannot read %s\n", path);
+		return false;
+	}
+	std::vector<uint8_t> gk_password, token;
+	if (!Fox_Derive_Gk_Password(it->second, &gk_password))
+		return false;
+	bool verified = Fox_Trusty_Gatekeeper_Verify(parent_id, sp_handle, gk_password, &token);
+	Fox_Wipe(gk_password);
+	if (!verified || !Fox_Add_Auth_Token(token))
+		return false;
+	printf("[unified] auth token for user %u added\n", parent_id);
+
+	// 2. Decrypt the profile's random password with the auth-bound key.
+	std::string blob;
+	if (!android::base::ReadFileToString(Fox_Profile_Lock_File(user_id), &blob) || blob.size() <= 12) {
+		printf("[unified] cannot read the profile lock file\n");
+		return false;
+	}
+	std::vector<uint8_t> iv(blob.begin(), blob.begin() + 12);
+	std::vector<uint8_t> ct(blob.begin() + 12, blob.end());
+	std::vector<uint8_t> tied;
+	if (!Fox_Keystore_Gcm_Decrypt("profile_key_name_decrypt_" + std::to_string(user_id), iv, ct, &tied))
+		return false;
+
+	// 3. It is an ordinary password credential from here on.
+	std::string tied_password(tied.begin(), tied.end());
+	Fox_Wipe(tied);
+	bool ok = Decrypt_User_Synth_Pass(user_id, tied_password);
+	OPENSSL_cleanse(&tied_password[0], tied_password.size());
+	printf("[unified] user %u %s\n", user_id, ok ? "decrypted" : "NOT decrypted");
+	return ok;
 }
 
 extern "C" int Get_Password_Type(const userid_t user_id, std::string& filename) {
