@@ -118,7 +118,11 @@ jobs:
             -u https://gitlab.com/OrangeFox/Manifest.git -b "${{ inputs.manifest_branch }}"
           ok=0
           for i in 1 2 3; do
-            if repo sync -c -j8 --no-clone-bundle --no-tags --optimized-fetch --force-sync; then
+            # network-bound: 16 parallel fetches, checkout on all cores; a
+            # retry drops to 8 fetches in case a server throttled us
+            nj=16; [ $i -gt 1 ] && nj=8
+            if repo sync -c --jobs-network=$nj --jobs-checkout=$(nproc) \
+                 --no-clone-bundle --no-tags --optimized-fetch --force-sync; then
               ok=1; break
             fi
             echo "repo sync failed (attempt $i)"; df -h "$SRC"; sleep 30
@@ -169,9 +173,11 @@ jobs:
 
       - name: Build
         env:
-          # soong_build is Go: soft limit near physical RAM. Run 47554891884
-          # used 12GiB and spent its time collecting garbage while in swap.
-          GOMEMLIMIT: 14GiB
+          # soong_build is Go. Its live heap is ~37 GB here (runs 47554891884,
+          # 47558517910), far above RAM: a limit below that (12/14GiB) only made
+          # the GC run back-to-back over swapped-out pages. Now a safety net
+          # just under RAM + swap (16 + 50 GB); normal GOGC pacing below it.
+          GOMEMLIMIT: 60GiB
         run: |
           # Run 47554891884: swap sat at exactly 20480 MB for 8+ min with RAM
           # full and 20 GB of the swap file unused -> a cgroup swap cap on the
@@ -207,6 +213,11 @@ jobs:
               top=$(ps -eo pid=,rss=,comm= --sort=-rss | head -1)
               tpid=$(echo $top | awk '{print $1}')
               tcg=$(awk -F: '$1=="0"{print $3}' /proc/$tpid/cgroup 2>/dev/null)
+              # once: does GOMEMLIMIT reach soong_build through soong_ui?
+              if [ -z "$envshown" ] && sp=$(pgrep -x soong_build | head -1) && [ -n "$sp" ]; then
+                echo "[env] soong_build pid $sp: $(tr '\0' '\n' < /proc/$sp/environ 2>/dev/null | grep -E '^GO(MEMLIMIT|GC)=' | tr '\n' ' ' || true)$(grep -qa GOMEMLIMIT /proc/$sp/environ 2>/dev/null || echo 'GOMEMLIMIT not passed')"
+                envshown=1
+              fi
               echo "[mem $(date -u +%H:%M)] $(free -m | awk '/Mem:/{printf "ram used %s/%s MB",$3,$2} /Swap:/{printf ", swap %s/%s MB",$3,$2}')," \
                    "disk $(df -h / | awk 'NR==2{print $3"/"$2}')," \
                    "top $(echo $top | awk '{printf "%s %d MB",$3,$2/1024}') in ${tcg:-?}" \
