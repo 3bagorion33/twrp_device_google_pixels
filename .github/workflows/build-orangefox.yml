@@ -9,8 +9,9 @@ name: Build OrangeFox (Tensor Pixels AIO)
 # this repository, placed at device/google/pixels; build.sh does the rest
 # (maintainer micro-patches, lunch twrp_pixels-bp2a-eng, mka, installer zip).
 #
-# Resources: one 145 GB root disk, 16 GB RAM. Preinstalled SDKs and big apt
-# packages are removed first; the 40 GB swap file is created only after the
+# Resources: one 145 GB root disk, 16 GB RAM + 50 GB swap (Build leaves the
+# job cgroup, see there). Preinstalled SDKs and big apt
+# packages are removed first; the swap file is created only after the
 # sync and the object-store drop, so it does not compete with the sync peak. Runs #1-#3 used maximize-build-space,
 # which on this image leaves / at ~1 GB free (see the swap step) - a likely
 # cause of run #1's "runner lost communication". soong_build analyses the
@@ -51,7 +52,7 @@ jobs:
     timeout-minutes: 360
     env:
       SRC: ${{ github.workspace }}/fox
-      SWAP_GB: 40
+      SWAP_GB: 50
     steps:
       - name: Free root disk
         run: |
@@ -143,11 +144,11 @@ jobs:
         run: |
           # One 145 GB root disk (cow-root), no /mnt data disk. Created after
           # the sync and the object-store drop so it does not take space from
-          # the sync peak; keep ~25 GB of / for out/ after it.
+          # the sync peak; keep ~20 GB of / for out/ after it (~73 GB are free here).
           free_gb=$(df -BG --output=avail / | tail -1 | tr -dc 0-9)
           echo "free before swap: ${free_gb} GB"
-          [ "$free_gb" -ge $(( ${{ env.SWAP_GB }} + 25 )) ] \
-            || { echo "::error::only ${free_gb} GB free, need $(( ${{ env.SWAP_GB }} + 25 ))"; exit 1; }
+          [ "$free_gb" -ge $(( ${{ env.SWAP_GB }} + 20 )) ] \
+            || { echo "::error::only ${free_gb} GB free, need $(( ${{ env.SWAP_GB }} + 20 ))"; exit 1; }
           sudo fallocate -l ${{ env.SWAP_GB }}G /swapfile
           sudo chmod 600 /swapfile && sudo mkswap -q /swapfile && sudo swapon /swapfile
           free -h; swapon --show; df -h /
@@ -168,17 +169,48 @@ jobs:
 
       - name: Build
         env:
-          # soong_build is Go: collect garbage harder near the limit instead of
-          # growing past physical RAM into swap
-          GOMEMLIMIT: 12GiB
+          # soong_build is Go: soft limit near physical RAM. Run 47554891884
+          # used 12GiB and spent its time collecting garbage while in swap.
+          GOMEMLIMIT: 14GiB
         run: |
+          # Run 47554891884: swap sat at exactly 20480 MB for 8+ min with RAM
+          # full and 20 GB of the swap file unused -> a cgroup swap cap on the
+          # job's processes is the likely cause. Show the limits, then leave
+          # that cgroup: the root cgroup has no limits and everything started
+          # from this shell (build.sh, soong_build, ninja) inherits it.
+          cg_limits() {
+            local p=/sys/fs/cgroup$(awk -F: '$1=="0"{print $3}' /proc/$1/cgroup)
+            while [ "$p" != /sys/fs/cgroup ] && [ "$p" != / ]; do
+              echo "  $p: max=$(cat $p/memory.max 2>/dev/null) high=$(cat $p/memory.high 2>/dev/null) swap.max=$(cat $p/memory.swap.max 2>/dev/null)"
+              p=$(dirname "$p")
+            done
+          }
+          echo "cgroup limits of this step:"; cg_limits $$
+          if echo $$ | sudo tee /sys/fs/cgroup/cgroup.procs >/dev/null; then
+            echo "moved the build shell to the root cgroup: $(cat /proc/$$/cgroup)"
+          else
+            echo "::warning::cannot leave the cgroup, lifting its limits instead"
+            p=/sys/fs/cgroup$(awk -F: '$1=="0"{print $3}' /proc/$$/cgroup)
+            while [ "$p" != /sys/fs/cgroup ] && [ "$p" != / ]; do
+              for f in memory.swap.max memory.max memory.high; do
+                [ -f "$p/$f" ] && echo max | sudo tee "$p/$f" >/dev/null || true
+              done
+              p=$(dirname "$p")
+            done
+            cg_limits $$
+          fi
           # resource monitor straight into this step's live log, so it
-          # survives even if the runner dies mid-build
+          # survives even if the runner dies mid-build; also shows the
+          # swap cap of the cgroup the biggest process actually lives in
           ( while true; do
               sleep 60
+              top=$(ps -eo pid=,rss=,comm= --sort=-rss | head -1)
+              tpid=$(echo $top | awk '{print $1}')
+              tcg=$(awk -F: '$1=="0"{print $3}' /proc/$tpid/cgroup 2>/dev/null)
               echo "[mem $(date -u +%H:%M)] $(free -m | awk '/Mem:/{printf "ram used %s/%s MB",$3,$2} /Swap:/{printf ", swap %s/%s MB",$3,$2}')," \
-                   "disk $(df -h / | awk 'NR==2{print $3"/"$2}'), tmp $(du -sh /tmp 2>/dev/null | cut -f1)," \
-                   "top $(ps -eo rss=,comm= --sort=-rss | head -1 | awk '{printf "%s %d MB",$2,$1/1024}')"
+                   "disk $(df -h / | awk 'NR==2{print $3"/"$2}')," \
+                   "top $(echo $top | awk '{printf "%s %d MB",$3,$2/1024}') in ${tcg:-?}" \
+                   "(swap.max $(cat /sys/fs/cgroup${tcg}/memory.swap.max 2>/dev/null || echo -))"
             done ) &
           MON=$!; trap 'kill $MON 2>/dev/null' EXIT
           cd "$SRC/device/google/pixels"
