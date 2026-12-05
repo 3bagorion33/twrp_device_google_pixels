@@ -85,3 +85,143 @@
  		</page>
  
  		<page name="trydecrypt">
+@@ -438,9 +487,59 @@
+ 				 When theme was reloaded, recovery shows up `main` page,
+ 				 then `filemanagerlist` page. -->
+ 
++			<!-- Fox: other FBE users (private space, work profile, secondary
++			     users) that did not open with the user 0 password.
++			     Decrypt_Device() already tried the same password and the
++			     default one on every other user; whoever is left has a
++			     password of its own. At startup, ask for it right away
++			     (of_next_user=1) instead of silently going to the main
++			     menu. The success actions below are mutually exclusive:
++			       menu (of_decrypt_from_menu != 0)         -> stock flow
++			       startup, everyone decrypted              -> stock flow
++			       startup, user 0 ok, others left          -> decrypt_next_user
++			       startup, next user ok (user id != 0)     -> stock flow
++			     of_next_user is set only by the third one and is a
++			     condition of the others, so setting it cannot re-fire them. -->
+ 			<action>
+ 				<condition var1="tw_operation_state" var2="1"/>
+ 				<condition var1="tw_operation_status" var2="0"/>
++				<condition var1="of_decrypt_from_menu" var2="0"/>
++				<condition var1="of_next_user" op="!=" var2="1"/>
++				<condition var1="tw_all_users_decrypted" var2="0"/>
++				<condition var1="tw_crypto_user_id" var2="0"/>
++				<action function="set">data_decrypted=1</action>
++				<action function="set">of_next_user=1</action>
++				<action function="page">decrypt_next_user</action>
++			</action>
++
++			<action>
++				<condition var1="tw_operation_state" var2="1"/>
++				<condition var1="tw_operation_status" var2="0"/>
++				<condition var1="of_decrypt_from_menu" var2="0"/>
++				<condition var1="of_next_user" op="!=" var2="1"/>
++				<condition var1="tw_all_users_decrypted" op="!=" var2="0"/>
++				<action function="set">data_decrypted=1</action>
++				<action function="set">tw_page_done=1</action>
++				<action function="set">of_reload_back=filemanagerlist</action>
++				<action function="check_and_reload"/>
++			</action>
++
++			<action>
++				<condition var1="tw_operation_state" var2="1"/>
++				<condition var1="tw_operation_status" var2="0"/>
++				<condition var1="of_decrypt_from_menu" var2="0"/>
++				<condition var1="of_next_user" var2="1"/>
++				<condition var1="tw_crypto_user_id" op="!=" var2="0"/>
++				<action function="set">data_decrypted=1</action>
++				<action function="set">tw_page_done=1</action>
++				<action function="set">of_reload_back=filemanagerlist</action>
++				<action function="check_and_reload"/>
++			</action>
++
++			<action>
++				<condition var1="tw_operation_state" var2="1"/>
++				<condition var1="tw_operation_status" var2="0"/>
++				<condition var1="of_decrypt_from_menu" op="!=" var2="0"/>
+ 				<action function="set">data_decrypted=1</action>
+ 				<action function="set">tw_page_done=1</action>
+ 				<!-- this function will correctly reload theme (or just back to menu)
+@@ -523,5 +622,79 @@
+ 				<action function="page">advanced</action>
+ 			</action>
+ 		</page>
++
++		<!-- Fox: startup follow-up after user 0 (see trydecrypt). Lists the
++		     users that are still locked; picking one opens the password
++		     page for it (tw_crypto_user_id/pwtype/display come from the
++		     listbox). Back, home and Skip finish startup without them;
++		     Advanced -> Decrypt users still works later. -->
++		<page name="decrypt_next_user">
++			<action>
++				<action function="set">tw_crypto_user_id_list=</action>
++				<action function="set">tw_crypto_password=</action>
++				<action function="set">tw_password_fail=0</action>
++				<action function="page">decrypt_next_user2</action>
++			</action>
++		</page>
++
++		<page name="decrypt_next_user2">
++			<template name="base"/>
++
++			<text style="text_ab_title">
++				<placement x="%col1_x_indent%" y="%ab_bc_y%"/>
++				<text>{@decrypt_next_user}</text>
++			</text>
++
++			<image>
++				<placement x="%col1_x%" y="%row1_1a_y%"/>
++				<image resource="icon_info"/>
++			</image>
++
++			<text style="text_body2">
++				<placement x="%col1_x_indent%" y="%row1_1a_y%"/>
++				<text>{@decrypt_next_user_note1}</text>
++			</text>
++
++			<text style="text_body2">
++				<placement x="%col1_x_indent%" y="%row1_3a_y%"/>
++				<text>{@decrypt_next_user_note2}</text>
++			</text>
++
++			<listbox style="group_list">
++				<placement x="0" y="%row2_2_y%" w="%screen_w%" h="%bl_h4%"/>
++				<icon selected="group" unselected="group" />
++				<data name="tw_crypto_user_id_list" />
++			</listbox>
++
++			<listbox style="group_list">
++				<placement x="0" y="%row5_3a_y%" w="%screen_w%" h="%bl_h1%"/>
++				<listitem name="{@decrypt_next_user_skip}">
++					<action function="set">tw_page_done=1</action>
++					<action function="page">main</action>
++				</listitem>
++			</listbox>
++
++			<action>
++				<condition var1="tw_crypto_user_id_list" op="modified"/>
++				<action function="set">tw_crypto_password=</action>
++				<action function="set">tw_password_fail=0</action>
++				<action function="set">of_show_pass=0</action>
++				<action function="page">decrypt</action>
++			</action>
++
++			<template name="gestures"/>
++
++			<action>
++				<touch key="home"/>
++				<action function="set">tw_page_done=1</action>
++				<action function="page">main</action>
++			</action>
++
++			<action>
++				<touch key="back"/>
++				<action function="set">tw_page_done=1</action>
++				<action function="page">main</action>
++			</action>
++		</page>
+ 	</pages>
+ </recovery>

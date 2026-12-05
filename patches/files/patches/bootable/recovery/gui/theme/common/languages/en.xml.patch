@@ -16,7 +16,18 @@
  		<string name="install_reboot_chk">Reboot after installation is complete</string>
  		<string name="options_hdr">Options</string>
  		<string name="zip_queue">Queue</string>
-@@ -763,6 +772,7 @@
+@@ -367,6 +376,10 @@
+ 		<string name="decrypt_user_success_fbe">User {1} Decrypted Successfully</string>
+ 		<string name="decrypt_user_fail_fbe">Failed to decrypt user {1}</string>
+ 		<string name="decrypt_data_user">Selected user</string>
++		<string name="decrypt_next_user">Other users</string>
++		<string name="decrypt_next_user_note1">User 0 password did not fit them.</string>
++		<string name="decrypt_next_user_note2">Pick one and enter its password.</string>
++		<string name="decrypt_next_user_skip">Skip</string>
+ 		<string name="data_users">Users</string>
+ 
+ 		<!-- Various console messages - these consist of user displayed messages, oftentimes errors -->
+@@ -763,6 +776,7 @@
  		<string name="unable_set_boot_slot">Error changing bootloader boot slot to {1}</string>
  		<string name="flash_ab_inactive">Flashing A/B zip to inactive slot: {1}</string>
  		<string name="flash_ab_reboot">To flash additional zips, please reboot recovery to switch to the updated slot.</string>

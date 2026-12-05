@@ -1,0 +1,25 @@
+--- a/bootable/recovery/gui/theme/portrait_hdpi/pages/templates/templates.xml
++++ b/bootable/recovery/gui/theme/portrait_hdpi/pages/templates/templates.xml
+@@ -895,6 +895,22 @@
+ 				<action function="page">decrypt_redirect</action>
+ 			</button>
+ 
++			<!-- Fox: startup follow-up user (mount.xml, decrypt_next_user):
++			     show whose password is asked; tap goes back to the list. -->
++			<text style="caption_hl">
++				<condition var1="of_decrypt_from_menu" var2="0"/>
++				<condition var1="of_next_user" var2="1"/>
++				<placement x="%col1_x_caption%" y="%row4_1_y%"/>
++				<text>{@decrypt_data_user}</text>
++			</text>
++
++			<text style="text_body1">
++				<condition var1="of_decrypt_from_menu" var2="0"/>
++				<condition var1="of_next_user" var2="1"/>
++				<placement x="%col1_x_caption%" y="%row4_2_y%"/>
++				<text>%tw_crypto_user_display%</text>
++			</text>
++
+ 			<template name="gestures"/>
+ 			
+ 			<!-- Crutch; TWRP can't focus on right input so just prevent user from tapping anywhere except 

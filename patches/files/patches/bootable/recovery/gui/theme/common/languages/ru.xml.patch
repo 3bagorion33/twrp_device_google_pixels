@@ -16,7 +16,18 @@
  		<string name="install_reboot_chk">Перезагрузка по окончании</string>
  		<string name="options_hdr">Настройки</string>
  		<string name="zip_queue">Очередь</string>
-@@ -764,6 +773,7 @@
+@@ -368,6 +377,10 @@
+ 		<string name="decrypt_user_success_fbe">Пользователь {1} успешно расшифрован</string>
+ 		<string name="decrypt_user_fail_fbe">Ошибка расшифровки пользователя {1}</string>
+ 		<string name="decrypt_data_user">Выбранный пользователь</string>
++		<string name="decrypt_next_user">Другие пользователи</string>
++		<string name="decrypt_next_user_note1">Пароль польз. 0 им не подошёл.</string>
++		<string name="decrypt_next_user_note2">Выберите и введите их пароль.</string>
++		<string name="decrypt_next_user_skip">Пропустить</string>
+ 		<string name="data_users">Пользователи</string>
+ 
+ 		<!-- Various console messages - these consist of user displayed messages, oftentimes errors -->
+@@ -764,6 +777,7 @@
  		<string name="unable_set_boot_slot">Ошибка изменения загрузочного слота {1}</string>
  		<string name="flash_ab_inactive">Прошивка A/B ZIP в неактивный слот: {1}</string>
  		<string name="flash_ab_reboot">Чтобы прошить дополнительные ZIP, перезагрузите рекавери, чтобы переключить слот.</string>

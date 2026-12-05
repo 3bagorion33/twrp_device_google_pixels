@@ -376,6 +376,10 @@
 		<string name="decrypt_user_success_fbe">User {1} Decrypted Successfully</string>
 		<string name="decrypt_user_fail_fbe">Failed to decrypt user {1}</string>
 		<string name="decrypt_data_user">Selected user</string>
+		<string name="decrypt_next_user">Other users</string>
+		<string name="decrypt_next_user_note1">User 0 password did not fit them.</string>
+		<string name="decrypt_next_user_note2">Pick one and enter its password.</string>
+		<string name="decrypt_next_user_skip">Skip</string>
 		<string name="data_users">Users</string>
 
 		<!-- Various console messages - these consist of user displayed messages, oftentimes errors -->
