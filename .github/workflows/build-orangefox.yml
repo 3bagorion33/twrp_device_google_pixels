@@ -55,15 +55,7 @@ jobs:
     steps:
       - name: Free root disk
         run: |
-          # big preinstalled SDKs; the checkout and out/ live on this disk
           df -h /
-          sudo rm -rf /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift \
-            /usr/local/.ghcup /usr/local/lib/node_modules /opt/microsoft /opt/google \
-            /opt/az /usr/local/share/powershell /usr/local/share/chromium \
-            /usr/lib/jvm /usr/lib/google-cloud-sdk /usr/share/miniconda /opt/pipx \
-            /usr/local/julia* /usr/share/kotlinc /usr/local/aws-cli \
-            /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
-          docker image prune -a -f >/dev/null 2>&1 || true
           # big apt packages nobody needs for an AOSP build (missing ones are skipped)
           pkgs=""
           for p in 'azure-cli' 'google-cloud-cli' 'google-chrome-stable' 'firefox' \
@@ -75,6 +67,23 @@ jobs:
           done
           [ -n "$pkgs" ] && sudo apt-get purge -y -qq $pkgs >/dev/null 2>&1 || true
           sudo apt-get autoremove -y -qq >/dev/null 2>&1 || true
+          # purge BEFORE deleting their directories: a package whose files are
+          # already gone fails its maintainer scripts and leaves dpkg broken
+          # (google-cloud-cli postinst -> "gcloud: not found", run 47552281645)
+          # big preinstalled SDKs; the checkout and out/ live on this disk
+          sudo rm -rf /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift \
+            /usr/local/.ghcup /usr/local/lib/node_modules /opt/microsoft /opt/google \
+            /opt/az /usr/local/share/powershell /usr/local/share/chromium \
+            /usr/lib/jvm /usr/lib/google-cloud-sdk /usr/share/miniconda /opt/pipx \
+            /usr/local/julia* /usr/share/kotlinc /usr/local/aws-cli \
+            /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          docker image prune -a -f >/dev/null 2>&1 || true
+          # anything still half-installed is dropped without its scripts
+          bad=$(dpkg-query -W -f='${db:Status-Abbrev} ${binary:Package}\n' 2>/dev/null \
+                | awk '$1!="ii" && $1!="rc" {print $2}')
+          [ -n "$bad" ] && { echo "force-purging: $bad"; sudo dpkg --purge --force-all $bad || true; }
+          sudo dpkg --configure -a
+          sudo apt-get check
           sudo apt-get clean
           sudo rm -rf /usr/local/share/vcpkg /usr/share/az_* /usr/local/bin/minikube \
             /usr/local/bin/stack /usr/local/share/cmake-* /var/lib/apt/lists/* || true
