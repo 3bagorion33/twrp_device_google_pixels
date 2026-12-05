@@ -153,7 +153,7 @@ jobs:
           free -h; swapon --show; df -h /
 
       - name: Check out device tree
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: fox/device/google/pixels
 
@@ -190,7 +190,7 @@ jobs:
             -j"$(nproc)" "${extra[@]}"
 
       - name: Upload installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: OrangeFox-${{ inputs.build_name }}-aio
           path: |
@@ -200,7 +200,7 @@ jobs:
 
       - name: Upload logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-logs
           path: |
