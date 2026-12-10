@@ -254,6 +254,19 @@ jobs:
             fox/builds/*.ramdisk.lz4
           if-no-files-found: error
 
+      - name: Upload raw recovery image
+        # the image is ready once mka finishes; keep it even if the
+        # payload/installer packing after it fails
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: OrangeFox-${{ inputs.build_name }}-raw-image
+          path: |
+            fox/out/target/product/pixels/OrangeFox-*.img
+            fox/out/target/product/pixels/OrangeFox-*.zip
+            fox/out/target/product/pixels/OrangeFox-*.md5
+          if-no-files-found: ignore
+
       - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@v7
