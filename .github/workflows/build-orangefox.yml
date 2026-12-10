@@ -15,7 +15,7 @@ name: Build OrangeFox (Tensor Pixels AIO)
 # sync and the object-store drop, so it does not compete with the sync peak. Runs #1-#3 used maximize-build-space,
 # which on this image leaves / at ~1 GB free (see the swap step) - a likely
 # cause of run #1's "runner lost communication". soong_build analyses the
-# whole tree in one Go process: GOMEMLIMIT, an OOM-protected runner agent and
+# whole tree in one Go process (~37 GB peak): swap, an OOM-protected agent and
 # a per-minute RAM/swap/disk line in the Build log show what it really needs.
 # drop_git_objects deletes the repo object store after sync (only `git
 # rev-parse` in the recovery makefiles needs it, and those calls tolerate
@@ -173,11 +173,11 @@ jobs:
 
       - name: Build
         env:
-          # soong_build is Go. Its live heap is ~37 GB here (runs 47554891884,
-          # 47558517910), far above RAM: a limit below that (12/14GiB) only made
-          # the GC run back-to-back over swapped-out pages. Now a safety net
-          # just under RAM + swap (16 + 50 GB); normal GOGC pacing below it.
-          GOMEMLIMIT: 60GiB
+          # GOMEMLIMIT is not set: soong_ui does not pass it on to soong_build
+          # (run 47562163832 printed '[env] ... GOMEMLIMIT not passed').
+          # ABI dumps (header-abi-dumper, .sdump) are not needed for a recovery
+          # and cost disk and time: run 47562163832 was at 136/145 GB at 43%.
+          SKIP_ABI_CHECKS: "true"
         run: |
           # Run 47554891884: swap sat at exactly 20480 MB for 8+ min with RAM
           # full and 20 GB of the swap file unused -> a cgroup swap cap on the
@@ -213,10 +213,23 @@ jobs:
               top=$(ps -eo pid=,rss=,comm= --sort=-rss | head -1)
               tpid=$(echo $top | awk '{print $1}')
               tcg=$(awk -F: '$1=="0"{print $3}' /proc/$tpid/cgroup 2>/dev/null)
-              # once: does GOMEMLIMIT reach soong_build through soong_ui?
-              if [ -z "$envshown" ] && sp=$(pgrep -x soong_build | head -1) && [ -n "$sp" ]; then
-                echo "[env] soong_build pid $sp: $(tr '\0' '\n' < /proc/$sp/environ 2>/dev/null | grep -E '^GO(MEMLIMIT|GC)=' | tr '\n' ' ' || true)$(grep -qa GOMEMLIMIT /proc/$sp/environ 2>/dev/null || echo 'GOMEMLIMIT not passed')"
-                envshown=1
+              # The swap file is only needed by soong_build (~37 GB peak). Once it
+              # and kati are gone and ninja compiles (2-3 GB RAM), drop the swap:
+              # 50 GB of disk back for out/ (run 47562163832 had 9 GB left at 43%).
+              if pgrep -x soong_build >/dev/null; then soong_seen=1; fi
+              if [ -n "$soong_seen" ] && [ -z "$swap_freed" ] \
+                 && ! pgrep -x soong_build >/dev/null && ! pgrep -f ckati >/dev/null \
+                 && pgrep -x ninja >/dev/null; then
+                sleep 30   # make sure ninja really runs compile jobs now
+                if ! pgrep -x soong_build >/dev/null && ! pgrep -f ckati >/dev/null; then
+                  echo "[swap] soong_build/kati done, releasing the swap file"
+                  if sudo swapoff /swapfile && sudo rm -f /swapfile; then
+                    echo "[swap] released: $(df -h / | awk 'NR==2{print $4}') free on /"
+                  else
+                    echo "[swap] swapoff failed, keeping it"
+                  fi
+                  swap_freed=1
+                fi
               fi
               echo "[mem $(date -u +%H:%M)] $(free -m | awk '/Mem:/{printf "ram used %s/%s MB",$3,$2} /Swap:/{printf ", swap %s/%s MB",$3,$2}')," \
                    "disk $(df -h / | awk 'NR==2{print $3"/"$2}')," \
