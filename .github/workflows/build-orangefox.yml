@@ -169,6 +169,32 @@ jobs:
             echo -1000 | sudo tee /proc/$p/oom_score_adj >/dev/null
           done
           sudo sysctl -q vm.swappiness=100
+          # Run 48557527863: 'runner lost communication' ~47 min into Build,
+          # around the soong_build peak (14 GB RAM + ~25 GB swap). Not an OOM
+          # kill: the agent most likely got paged out and stopped answering.
+          # Guarantee its cgroup memory (memory.min, needed on every ancestor
+          # for the protection to take effect) so reclaim leaves it in RAM;
+          # the build itself runs in the root cgroup (see Build), unprotected.
+          # Also give the agent CPU/IO priority over the build.
+          w=$(pgrep -f 'Runner.Worker' | head -1 || true)
+          if [ -n "$w" ]; then
+            cg=/sys/fs/cgroup$(awk -F: '$1=="0"{print $3}' /proc/$w/cgroup)
+            echo "agent cgroup: $cg"
+            p=$cg
+            while [ "$p" != /sys/fs/cgroup ] && [ "$p" != / ]; do
+              echo 2G | sudo tee "$p/memory.min" >/dev/null \
+                && echo "  $p memory.min=$(cat $p/memory.min)" \
+                || echo "::warning::cannot set memory.min on $p"
+              p=$(dirname "$p")
+            done
+            for pid in $(cat "$cg/cgroup.procs"); do
+              sudo renice -n -10 -p "$pid" >/dev/null 2>&1 || true
+              sudo ionice -c2 -n0 -p "$pid" 2>/dev/null || true
+            done
+            echo "agent procs: $(ps -o pid=,ni=,comm= -p $(cat $cg/cgroup.procs | tr '\n' ',' | sed 's/,$//') | tr '\n' ';')"
+          else
+            echo "::warning::Runner.Worker not found, agent not pinned"
+          fi
           free -h; swapon --show
 
       - name: Build
@@ -231,7 +257,8 @@ jobs:
                   swap_freed=1
                 fi
               fi
-              echo "[mem $(date -u +%H:%M)] $(free -m | awk '/Mem:/{printf "ram used %s/%s MB",$3,$2} /Swap:/{printf ", swap %s/%s MB",$3,$2}')," \
+              wsw=$(awk '/VmSwap/{printf "%d MB",$2/1024}' /proc/$(pgrep -f Runner.Worker | head -1)/status 2>/dev/null)
+              echo "[mem $(date -u +%H:%M)] agent swap ${wsw:-?}, $(free -m | awk '/Mem:/{printf "ram used %s/%s MB",$3,$2} /Swap:/{printf ", swap %s/%s MB",$3,$2}')," \
                    "disk $(df -h / | awk 'NR==2{print $3"/"$2}')," \
                    "top $(echo $top | awk '{printf "%s %d MB",$3,$2/1024}') in ${tcg:-?}" \
                    "(swap.max $(cat /sys/fs/cgroup${tcg}/memory.swap.max 2>/dev/null || echo -))"
