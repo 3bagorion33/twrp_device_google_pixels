@@ -427,6 +427,7 @@ namespace keystore {
 #define SYNTHETIC_PASSWORD_VERSION_V1 1
 #define SYNTHETIC_PASSWORD_VERSION_V2 2
 #define SYNTHETIC_PASSWORD_VERSION_V3 3
+#define SYNTHETIC_PASSWORD_VERSION_V4 4
 #define SYNTHETIC_PASSWORD_PASSWORD_BASED 0
 #define SYNTHETIC_PASSWORD_KEY_PREFIX "USRSKEY_synthetic_password_"
 #define USR_PRIVATE_KEY_PREFIX "USRPKEY_synthetic_password_"
@@ -479,7 +480,8 @@ namespace keystore {
 			return disk_decryption_secret_key;
 		unsigned char* byteptr = (unsigned char*)spblob_data.data();
 		if (*byteptr != SYNTHETIC_PASSWORD_VERSION_V2 && *byteptr != SYNTHETIC_PASSWORD_VERSION_V1
-				&& *byteptr != SYNTHETIC_PASSWORD_VERSION_V3) {
+				&& *byteptr != SYNTHETIC_PASSWORD_VERSION_V3
+				&& *byteptr != SYNTHETIC_PASSWORD_VERSION_V4) {
 			printf("Unsupported synthetic password version %i\n", *byteptr);
 			return disk_decryption_secret_key;
 		}
@@ -491,8 +493,9 @@ namespace keystore {
 		}
 		byteptr++; // Now we're pointing to the blob data itself
 		if (*synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V2
-				|| *synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V3) {
-			printf("spblob v2 / v3\n");
+				|| *synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V3
+				|| *synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V4) {
+			printf("spblob v%u\n", *synthetic_password_version);
 			/* Version 2 / 3 of the spblob is basically the same as version 1, but the order of getting the intermediate key and disk decryption key have been flip-flopped
 			* as seen in https://android.googlesource.com/platform/frameworks/base/+/5025791ac6d1538224e19189397de8d71dcb1a12
 			*/
@@ -601,11 +604,21 @@ namespace keystore {
 			// printf("secret key:  "); output_hex((const unsigned char*)secret_key, secret_key_real_size); printf("\n");
 			// The payload data from the keystore update is further personalized at https://android.googlesource.com/platform/frameworks/base/+/android-8.0.0_r23/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java#153
 			// We now have the disk decryption key!
-			if (*synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V3) {
-				// V3 uses SP800 instead of SHA512
-				disk_decryption_secret_key = PersonalizedHashSP800(PERSONALIZATION_FBE_KEY, PERSONALISATION_CONTEXT, (const char*)secret_key, secret_key_real_size);
-			} else {
-				disk_decryption_secret_key = PersonalizedHash(PERSONALIZATION_FBE_KEY, (const char*)secret_key, secret_key_real_size);
+			switch (*synthetic_password_version) {
+				case SYNTHETIC_PASSWORD_VERSION_V4:
+					disk_decryption_secret_key = PersonalizedHashSP800Sha512(
+							PERSONALIZATION_FBE_KEY, PERSONALISATION_CONTEXT,
+							(const char*)secret_key, secret_key_real_size);
+					break;
+				case SYNTHETIC_PASSWORD_VERSION_V3:
+					disk_decryption_secret_key = PersonalizedHashSP800(
+							PERSONALIZATION_FBE_KEY, PERSONALISATION_CONTEXT,
+							(const char*)secret_key, secret_key_real_size);
+					break;
+				default:
+					disk_decryption_secret_key = PersonalizedHash(
+							PERSONALIZATION_FBE_KEY, (const char*)secret_key, secret_key_real_size);
+					break;
 			}
 			// printf("disk_decryption_secret_key: '%s'\n", disk_decryption_secret_key.c_str());
 			free(secret_key);
