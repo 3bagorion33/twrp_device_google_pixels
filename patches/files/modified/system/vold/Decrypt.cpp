@@ -40,6 +40,7 @@
 #include <openssl/aes.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/mem.h>
 #include <openssl/rand.h>
 
 #include <dirent.h>
@@ -1240,7 +1241,7 @@ static bool Fox_Add_Auth_Token(const std::vector<uint8_t>& token) {
 	authToken.authenticatorType = static_cast<HardwareAuthenticatorType>(
 			betoh32(hwAuthToken->authenticator_type));
 	authToken.mac.assign(&hwAuthToken->hmac[0], &hwAuthToken->hmac[32]);
-	::ndk::SpAIBinder binder(AServiceManager_getService("android.security.authorization"));
+	::ndk::SpAIBinder binder(AServiceManager_checkService("android.security.authorization"));
 	auto service = aidl::android::security::authorization::IKeystoreAuthorization::fromBinder(binder);
 	if (service == nullptr) {
 		printf("[unified] keystore authorization service not available\n");
