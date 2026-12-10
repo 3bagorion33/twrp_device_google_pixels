@@ -111,40 +111,7 @@
  }
  
  android::sp<IBinder> getKeystoreBinderRetry() {
-@@ -427,6 +489,7 @@
- #define SYNTHETIC_PASSWORD_VERSION_V1 1
- #define SYNTHETIC_PASSWORD_VERSION_V2 2
- #define SYNTHETIC_PASSWORD_VERSION_V3 3
-+#define SYNTHETIC_PASSWORD_VERSION_V4 4
- #define SYNTHETIC_PASSWORD_PASSWORD_BASED 0
- #define SYNTHETIC_PASSWORD_KEY_PREFIX "USRSKEY_synthetic_password_"
- #define USR_PRIVATE_KEY_PREFIX "USRPKEY_synthetic_password_"
-@@ -479,7 +542,8 @@
- 			return disk_decryption_secret_key;
- 		unsigned char* byteptr = (unsigned char*)spblob_data.data();
- 		if (*byteptr != SYNTHETIC_PASSWORD_VERSION_V2 && *byteptr != SYNTHETIC_PASSWORD_VERSION_V1
--				&& *byteptr != SYNTHETIC_PASSWORD_VERSION_V3) {
-+				&& *byteptr != SYNTHETIC_PASSWORD_VERSION_V3
-+				&& *byteptr != SYNTHETIC_PASSWORD_VERSION_V4) {
- 			printf("Unsupported synthetic password version %i\n", *byteptr);
- 			return disk_decryption_secret_key;
- 		}
-@@ -491,8 +555,12 @@
- 		}
- 		byteptr++; // Now we're pointing to the blob data itself
- 		if (*synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V2
--				|| *synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V3) {
--			printf("spblob v2 / v3\n");
-+				|| *synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V3
-+				|| *synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V4) {
-+			if (*synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V4)
-+				printf("spblob v4\n");
-+			else
-+				printf("spblob v2 / v3\n");
- 			/* Version 2 / 3 of the spblob is basically the same as version 1, but the order of getting the intermediate key and disk decryption key have been flip-flopped
- 			* as seen in https://android.googlesource.com/platform/frameworks/base/+/5025791ac6d1538224e19189397de8d71dcb1a12
- 			*/
-@@ -593,15 +661,144 @@
+@@ -596,29 +658,148 @@
  			EVP_DecryptUpdate(d_ctx, secret_key, &actual_size, intermediate_cipher_text, cipher_size);
  			unsigned char tag[AES_BLOCK_SIZE];
  			EVP_CIPHER_CTX_ctrl(d_ctx, EVP_CTRL_GCM_SET_TAG, 16, tag);
@@ -158,7 +125,21 @@
 -			// printf("secret key:  "); output_hex((const unsigned char*)secret_key, secret_key_real_size); printf("\n");
 -			// The payload data from the keystore update is further personalized at https://android.googlesource.com/platform/frameworks/base/+/android-8.0.0_r23/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java#153
 -			// We now have the disk decryption key!
--			if (*synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V3) {
+-			switch (*synthetic_password_version) {
+-				case SYNTHETIC_PASSWORD_VERSION_V4:
+-					disk_decryption_secret_key = PersonalizedHashSP800Sha512(
+-							PERSONALIZATION_FBE_KEY, PERSONALISATION_CONTEXT,
+-							(const char*)secret_key, secret_key_real_size);
+-					break;
+-				case SYNTHETIC_PASSWORD_VERSION_V3:
+-					disk_decryption_secret_key = PersonalizedHashSP800(
+-							PERSONALIZATION_FBE_KEY, PERSONALISATION_CONTEXT,
+-							(const char*)secret_key, secret_key_real_size);
+-					break;
+-				default:
+-					disk_decryption_secret_key = PersonalizedHash(
+-							PERSONALIZATION_FBE_KEY, (const char*)secret_key, secret_key_real_size);
+-					break;
 +			Fox_SP_Remember_Candidate(user_id, *synthetic_password_version, secret_key, secret_key_real_size);
 +			if (*synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V4) {
 +				// V4 (Android 17): same blob layers as V3 (keystore AES-GCM,
@@ -291,10 +272,14 @@
 +					}
 +				}
 +			} else if (*synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V3) {
- 				// V3 uses SP800 instead of SHA512
- 				disk_decryption_secret_key = PersonalizedHashSP800(PERSONALIZATION_FBE_KEY, PERSONALISATION_CONTEXT, (const char*)secret_key, secret_key_real_size);
- 			} else {
-@@ -629,7 +826,7 @@
++				// V3 uses SP800 instead of SHA512
++				disk_decryption_secret_key = PersonalizedHashSP800(PERSONALIZATION_FBE_KEY, PERSONALISATION_CONTEXT, (const char*)secret_key, secret_key_real_size);
++			} else {
++				disk_decryption_secret_key = PersonalizedHash(PERSONALIZATION_FBE_KEY, (const char*)secret_key, secret_key_real_size);
+ 			}
+ 			// printf("disk_decryption_secret_key: '%s'\n", disk_decryption_secret_key.c_str());
+ 			free(secret_key);
+@@ -642,7 +823,7 @@
  }
  
  bool Is_Weaver(const std::string& spblob_path, const std::string& handle_str) {
@@ -303,7 +288,7 @@
  	struct stat st;
  	std::vector<std::string> weaver_file_paths = {
  		spblob_path + handle_str + ".weaver",
-@@ -638,10 +835,12 @@
+@@ -651,10 +832,12 @@
  	};
      for (auto& weaver_file : weaver_file_paths) {
  		if (stat(weaver_file.c_str(), &st) == 0) {
@@ -316,7 +301,7 @@
  	return false;
  }
  
-@@ -752,9 +951,18 @@
+@@ -765,9 +948,18 @@
  		// Send the slot from the .weaver file, the computed weaver key, and get the escrowed key data
  		std::vector<uint8_t> weaver_payload;
  		// TODO: we should return more information about the status including time delays before the next retry
@@ -337,7 +322,7 @@
  		}
  		// printf("weaver payload: "); output_hex(&weaver_payload); printf("\n");
  		// Done with weaverVerify
-@@ -891,7 +1099,7 @@
+@@ -904,7 +1096,7 @@
  					authToken.authenticatorType = static_cast<HardwareAuthenticatorType>(
  							betoh32(hwAuthToken->authenticator_type));
  					authToken.mac.assign(&hwAuthToken->hmac[0], &hwAuthToken->hmac[32]);
@@ -346,7 +331,7 @@
  					::ndk::SpAIBinder binder(authzAIBinder);
  					auto service = aidl::android::security::authorization::IKeystoreAuthorization::fromBinder(binder);
  					if (service == NULL) {
-@@ -915,13 +1123,289 @@
+@@ -928,13 +1120,269 @@
  	}
  
  	if (!Decrypt_CE_storage(user_id, secret)) {
@@ -532,7 +517,7 @@
 +// SyntheticPassword.deriveGkPassword() = deriveSubkey("sp-gk-authentication"):
 +// V3 -> SP800-108 (HMAC-SHA256) with the personalization context,
 +// V1/V2 -> personalizedHash (SHA-512 over the padded label + SP).
-+// V4 follows this tree's assumption for the FBE key (HMAC-SHA512, 32 bytes).
++// V4 -> SP800-108 with HMAC-SHA512 (first 32 bytes), as for the V4 FBE key.
 +static bool Fox_Derive_Gk_Password(const fox_sp_entry& e, std::vector<uint8_t>* out) {
 +	static const char* kLabel = "sp-gk-authentication";
 +	const char* sp = reinterpret_cast<const char*>(e.sp.data());
@@ -541,29 +526,9 @@
 +		return out->size() == 32;
 +	}
 +	if (e.version == 4) {
-+		HMAC_CTX ctx;
-+		HMAC_CTX_init(&ctx);
-+		HMAC_Init_ex(&ctx, e.sp.data(), e.sp.size(), EVP_sha512(), NULL);
-+		unsigned int v = 1;
-+		endianswap(&v);
-+		HMAC_Update(&ctx, (const unsigned char*)&v, 4);
-+		HMAC_Update(&ctx, (const unsigned char*)kLabel, strlen(kLabel));
-+		const unsigned char divider = 0;
-+		HMAC_Update(&ctx, &divider, 1);
-+		HMAC_Update(&ctx, (const unsigned char*)PERSONALISATION_CONTEXT, strlen(PERSONALISATION_CONTEXT));
-+		v = strlen(PERSONALISATION_CONTEXT) * 8;
-+		endianswap(&v);
-+		HMAC_Update(&ctx, (const unsigned char*)&v, 4);
-+		v = 256;
-+		endianswap(&v);
-+		HMAC_Update(&ctx, (const unsigned char*)&v, 4);
-+		unsigned char h[SHA512_DIGEST_LENGTH];
-+		unsigned int hl = 0;
-+		HMAC_Final(&ctx, h, &hl);
-+		HMAC_CTX_cleanup(&ctx);
-+		out->assign(h, h + 32);
-+		OPENSSL_cleanse(h, sizeof(h));
-+		return true;
++		// same KDF as the V4 FBE key (vold ed212cd): SP800-108, HMAC-SHA512
++		*out = Fox_Unhex(PersonalizedHashSP800Sha512(kLabel, PERSONALISATION_CONTEXT, sp, e.sp.size()));
++		return out->size() == 32;
 +	}
 +	void* h = PersonalizedHashBinary(kLabel, sp, e.sp.size());
 +	if (!h)

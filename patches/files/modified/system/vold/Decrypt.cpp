@@ -557,10 +557,7 @@ namespace keystore {
 		if (*synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V2
 				|| *synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V3
 				|| *synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V4) {
-			if (*synthetic_password_version == SYNTHETIC_PASSWORD_VERSION_V4)
-				printf("spblob v4\n");
-			else
-				printf("spblob v2 / v3\n");
+			printf("spblob v%u\n", *synthetic_password_version);
 			/* Version 2 / 3 of the spblob is basically the same as version 1, but the order of getting the intermediate key and disk decryption key have been flip-flopped
 			* as seen in https://android.googlesource.com/platform/frameworks/base/+/5025791ac6d1538224e19189397de8d71dcb1a12
 			*/
@@ -1305,7 +1302,7 @@ static std::vector<uint8_t> Fox_Unhex(const std::string& h) {
 // SyntheticPassword.deriveGkPassword() = deriveSubkey("sp-gk-authentication"):
 // V3 -> SP800-108 (HMAC-SHA256) with the personalization context,
 // V1/V2 -> personalizedHash (SHA-512 over the padded label + SP).
-// V4 follows this tree's assumption for the FBE key (HMAC-SHA512, 32 bytes).
+// V4 -> SP800-108 with HMAC-SHA512 (first 32 bytes), as for the V4 FBE key.
 static bool Fox_Derive_Gk_Password(const fox_sp_entry& e, std::vector<uint8_t>* out) {
 	static const char* kLabel = "sp-gk-authentication";
 	const char* sp = reinterpret_cast<const char*>(e.sp.data());
@@ -1314,29 +1311,9 @@ static bool Fox_Derive_Gk_Password(const fox_sp_entry& e, std::vector<uint8_t>* 
 		return out->size() == 32;
 	}
 	if (e.version == 4) {
-		HMAC_CTX ctx;
-		HMAC_CTX_init(&ctx);
-		HMAC_Init_ex(&ctx, e.sp.data(), e.sp.size(), EVP_sha512(), NULL);
-		unsigned int v = 1;
-		endianswap(&v);
-		HMAC_Update(&ctx, (const unsigned char*)&v, 4);
-		HMAC_Update(&ctx, (const unsigned char*)kLabel, strlen(kLabel));
-		const unsigned char divider = 0;
-		HMAC_Update(&ctx, &divider, 1);
-		HMAC_Update(&ctx, (const unsigned char*)PERSONALISATION_CONTEXT, strlen(PERSONALISATION_CONTEXT));
-		v = strlen(PERSONALISATION_CONTEXT) * 8;
-		endianswap(&v);
-		HMAC_Update(&ctx, (const unsigned char*)&v, 4);
-		v = 256;
-		endianswap(&v);
-		HMAC_Update(&ctx, (const unsigned char*)&v, 4);
-		unsigned char h[SHA512_DIGEST_LENGTH];
-		unsigned int hl = 0;
-		HMAC_Final(&ctx, h, &hl);
-		HMAC_CTX_cleanup(&ctx);
-		out->assign(h, h + 32);
-		OPENSSL_cleanse(h, sizeof(h));
-		return true;
+		// same KDF as the V4 FBE key (vold ed212cd): SP800-108, HMAC-SHA512
+		*out = Fox_Unhex(PersonalizedHashSP800Sha512(kLabel, PERSONALISATION_CONTEXT, sp, e.sp.size()));
+		return out->size() == 32;
 	}
 	void* h = PersonalizedHashBinary(kLabel, sp, e.sp.size());
 	if (!h)
