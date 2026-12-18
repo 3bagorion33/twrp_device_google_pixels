@@ -43,6 +43,7 @@
 #include <openssl/mem.h>
 #include <openssl/rand.h>
 
+#include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <string.h>
@@ -1324,22 +1325,90 @@ static bool Fox_Derive_Gk_Password(const fox_sp_entry& e, std::vector<uint8_t>* 
 	return true;
 }
 
+// Where the encrypted random password of a unified-lock profile lives:
+// - up to Android 16: /data/system/users/<id>/gatekeeper.profile.key
+//   (LockSettingsStorage.getChildProfileLockFile);
+// - Android 17 (seen on stallion CP4A.261205.008.B4, not yet in public
+//   AOSP): /data/system_de/<id>/spblob/<protector>.profile_pwd, 108 bytes,
+//   the same size as the old IV(12) + AES-GCM(80-char password) + tag(16).
+// Returns the first file found, or "".
 static std::string Fox_Profile_Lock_File(userid_t user_id) {
-	return "/data/system/users/" + std::to_string(user_id) + "/gatekeeper.profile.key";
+	struct stat st;
+	std::string legacy = "/data/system/users/" + std::to_string(user_id) + "/gatekeeper.profile.key";
+	if (stat(legacy.c_str(), &st) == 0 && st.st_size > 12)
+		return legacy;
+	std::string dir = "/data/system_de/" + std::to_string(user_id) + "/spblob/";
+	std::string found;
+	if (DIR* d = opendir(dir.c_str())) {
+		while (struct dirent* e = readdir(d)) {
+			std::string n = e->d_name;
+			const std::string suffix = ".profile_pwd";
+			if (n.size() > suffix.size()
+					&& n.compare(n.size() - suffix.size(), suffix.size(), suffix) == 0
+					&& stat((dir + n).c_str(), &st) == 0 && st.st_size > 12) {
+				found = dir + n;
+				break;
+			}
+		}
+		closedir(d);
+	}
+	return found;
 }
 
 extern "C" bool Is_Unified_Profile(const userid_t user_id) {
-	struct stat st;
-	return user_id != 0 && stat(Fox_Profile_Lock_File(user_id).c_str(), &st) == 0
-		&& st.st_size > 12;
+	return user_id != 0 && !Fox_Profile_Lock_File(user_id).empty();
+}
+
+// Aliases in the locksettings Keystore namespace that may hold the profile
+// key: the AOSP name first, then any other alias that mentions "profile"
+// and this user id (Android 17 may have renamed it). All aliases with
+// "profile" are logged.
+static std::vector<std::string> Fox_Profile_Key_Aliases(userid_t user_id) {
+	std::vector<std::string> out;
+	const std::string uid = std::to_string(user_id);
+	out.push_back("profile_key_name_decrypt_" + uid);
+	::ndk::SpAIBinder ksBinder(AServiceManager_checkService("android.system.keystore2.IKeystoreService/default"));
+	auto ks = ks2::IKeystoreService::fromBinder(ksBinder);
+	if (ks == nullptr)
+		return out;
+	std::vector<ks2::KeyDescriptor> entries;
+	auto rc = ks->listEntries(ks2::Domain::SELINUX, NAMESPACE_LOCKSETTINGS, &entries);
+	if (!rc.isOk()) {
+		printf("[unified] listEntries failed: %s\n", rc.getDescription().c_str());
+		return out;
+	}
+	printf("[unified] locksettings keystore: %zu entries\n", entries.size());
+	for (auto& e : entries) {
+		if (!e.alias)
+			continue;
+		const std::string& a = *e.alias;
+		if (a.find("profile") == std::string::npos)
+			continue;
+		printf("[unified]   alias %s\n", a.c_str());
+		bool ends_with_uid = a.size() > uid.size()
+			&& a.compare(a.size() - uid.size(), uid.size(), uid) == 0
+			&& !isdigit((unsigned char)a[a.size() - uid.size() - 1]);
+		if (ends_with_uid && a.find("encrypt_") == std::string::npos
+				&& std::find(out.begin(), out.end(), a) == out.end())
+			out.push_back(a);
+	}
+	return out;
 }
 
 extern "C" bool Decrypt_User_Unified_Profile(const userid_t user_id, const userid_t parent_id) {
 	printf("[unified] user %u: trying the lock tied to user %u\n", user_id, parent_id);
-	if (!Is_Unified_Profile(user_id)) {
-		printf("[unified] no %s, the profile has a lock of its own\n", Fox_Profile_Lock_File(user_id).c_str());
+	const std::string lock_file = Fox_Profile_Lock_File(user_id);
+	if (lock_file.empty()) {
+		printf("[unified] no gatekeeper.profile.key / *.profile_pwd, the profile has a lock of its own\n");
 		return false;
 	}
+	std::string blob;
+	if (!android::base::ReadFileToString(lock_file, &blob) || blob.size() <= 12 + 16) {
+		printf("[unified] cannot read %s\n", lock_file.c_str());
+		return false;
+	}
+	printf("[unified] profile lock: %s (%zu bytes, first bytes %02x %02x)\n", lock_file.c_str(),
+			blob.size(), (unsigned char)blob[0], (unsigned char)blob[1]);
 	auto it = fox_sp_cache.find(parent_id);
 	if (it == fox_sp_cache.end() || it->second.sp.empty()) {
 		printf("[unified] user %u was not unlocked in this session\n", parent_id);
@@ -1363,15 +1432,28 @@ extern "C" bool Decrypt_User_Unified_Profile(const userid_t user_id, const useri
 	printf("[unified] auth token for user %u added\n", parent_id);
 
 	// 2. Decrypt the profile's random password with the auth-bound key.
-	std::string blob;
-	if (!android::base::ReadFileToString(Fox_Profile_Lock_File(user_id), &blob) || blob.size() <= 12) {
-		printf("[unified] cannot read the profile lock file\n");
-		return false;
-	}
-	std::vector<uint8_t> iv(blob.begin(), blob.begin() + 12);
-	std::vector<uint8_t> ct(blob.begin() + 12, blob.end());
+	// Layout IV(12) + ciphertext + tag(16); a small header in front of it
+	// (version/type bytes) is tried too: the 80-char password fits best.
+	std::vector<size_t> offsets;
+	for (size_t off = 0; off <= 4 && blob.size() > off + 12 + 16; off++)
+		if (blob.size() - off - 12 - 16 == 80) offsets.insert(offsets.begin(), off);
+		else offsets.push_back(off);
 	std::vector<uint8_t> tied;
-	if (!Fox_Keystore_Gcm_Decrypt("profile_key_name_decrypt_" + std::to_string(user_id), iv, ct, &tied))
+	bool got = false;
+	for (const auto& alias : Fox_Profile_Key_Aliases(user_id)) {
+		for (size_t off : offsets) {
+			std::vector<uint8_t> iv(blob.begin() + off, blob.begin() + off + 12);
+			std::vector<uint8_t> ct(blob.begin() + off + 12, blob.end());
+			if (Fox_Keystore_Gcm_Decrypt(alias, iv, ct, &tied)) {
+				printf("[unified] profile password decrypted (alias %s, offset %zu, %zu bytes)\n",
+						alias.c_str(), off, tied.size());
+				got = true;
+				break;
+			}
+		}
+		if (got) break;
+	}
+	if (!got)
 		return false;
 
 	// 3. It is an ordinary password credential from here on.
