@@ -387,16 +387,18 @@ bool Get_Weaver_Data(const std::string& spblob_path, const std::string& handle_s
 	if (found_file == false) {
 		printf("Get_Weaver_Data: No weaver file found for %s\n", handle_str.c_str());
 		return found_file;
-	} else {
-		// output_hex(weaver_data.data(), weaver_data.size());printf("\n");
-		const unsigned char* byteptr = (const unsigned char*)weaver_data.data();
-		wd->version = *byteptr;
-		// printf("weaver version %i\n", wd->version);
-		const int* intptr = (const int*)weaver_data.data() + sizeof(unsigned char);
-		wd->slot = *intptr;
-		//endianswap(&wd->slot); not needed
-		// printf("weaver slot %i\n", wd->slot);
 	}
+	if (weaver_data.size() < 5) {
+		printf("Get_Weaver_Data: Invalid weaver file size %zu\n", weaver_data.size());
+		return false;
+	}
+	const unsigned char* byteptr = (const unsigned char*)weaver_data.data();
+	wd->version = byteptr[0];
+	wd->slot = static_cast<int>(
+			(static_cast<uint32_t>(byteptr[1]) << 24) |
+			(static_cast<uint32_t>(byteptr[2]) << 16) |
+			(static_cast<uint32_t>(byteptr[3]) << 8) |
+			static_cast<uint32_t>(byteptr[4]));
 	return found_file;
 }
 
