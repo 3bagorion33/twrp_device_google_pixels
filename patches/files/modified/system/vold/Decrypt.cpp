@@ -1357,13 +1357,20 @@ extern "C" bool Is_Unified_Profile(const userid_t user_id) {
 }
 
 // Aliases in the locksettings Keystore namespace that may hold the profile
-// key: the AOSP name first, then any other alias that mentions "profile"
-// and this user id (Android 17 may have renamed it). All aliases with
-// "profile" are logged.
-static std::vector<std::string> Fox_Profile_Key_Aliases(userid_t user_id) {
+// key, in order:
+// 1. profile_key_name_decrypt_<id>.<protector> - Android 17 (stallion
+//    CP4A.261205.008.B4 lists exactly this next to <protector>.profile_pwd);
+// 2. profile_key_name_decrypt_<id> - Android <= 16;
+// 3. any other profile_key_name_decrypt_<id>.* alias.
+// The unified_profile_cache_* keys are not candidates (in-memory password
+// cache; decrypting the lock with it gives VERIFICATION_FAILED). All
+// aliases with "profile" are logged.
+static std::vector<std::string> Fox_Profile_Key_Aliases(userid_t user_id, const std::string& protector) {
 	std::vector<std::string> out;
-	const std::string uid = std::to_string(user_id);
-	out.push_back("profile_key_name_decrypt_" + uid);
+	const std::string base = "profile_key_name_decrypt_" + std::to_string(user_id);
+	if (!protector.empty())
+		out.push_back(base + "." + protector);
+	out.push_back(base);
 	::ndk::SpAIBinder ksBinder(AServiceManager_checkService("android.system.keystore2.IKeystoreService/default"));
 	auto ks = ks2::IKeystoreService::fromBinder(ksBinder);
 	if (ks == nullptr)
@@ -1375,19 +1382,24 @@ static std::vector<std::string> Fox_Profile_Key_Aliases(userid_t user_id) {
 		return out;
 	}
 	printf("[unified] locksettings keystore: %zu entries\n", entries.size());
+	std::vector<std::string> present;
 	for (auto& e : entries) {
-		if (!e.alias)
+		if (!e.alias || e.alias->find("profile") == std::string::npos)
 			continue;
-		const std::string& a = *e.alias;
-		if (a.find("profile") == std::string::npos)
-			continue;
-		printf("[unified]   alias %s\n", a.c_str());
-		bool ends_with_uid = a.size() > uid.size()
-			&& a.compare(a.size() - uid.size(), uid.size(), uid) == 0
-			&& !isdigit((unsigned char)a[a.size() - uid.size() - 1]);
-		if (ends_with_uid && a.find("encrypt_") == std::string::npos
-				&& std::find(out.begin(), out.end(), a) == out.end())
-			out.push_back(a);
+		printf("[unified]   alias %s\n", e.alias->c_str());
+		present.push_back(*e.alias);
+		if (e.alias->compare(0, base.size() + 1, base + ".") == 0
+				&& std::find(out.begin(), out.end(), *e.alias) == out.end())
+			out.push_back(*e.alias);
+	}
+	// Known-absent names are dropped so the log shows only real attempts.
+	if (!present.empty()) {
+		std::vector<std::string> kept;
+		for (auto& a : out)
+			if (std::find(present.begin(), present.end(), a) != present.end())
+				kept.push_back(a);
+		if (!kept.empty())
+			out.swap(kept);
 	}
 	return out;
 }
@@ -1437,7 +1449,14 @@ extern "C" bool Decrypt_User_Unified_Profile(const userid_t user_id, const useri
 		else offsets.push_back(off);
 	std::vector<uint8_t> tied;
 	bool got = false;
-	for (const auto& alias : Fox_Profile_Key_Aliases(user_id)) {
+	// <protector>.profile_pwd -> <protector> (Android 17 key alias suffix)
+	std::string protector;
+	{
+		size_t slash = lock_file.rfind('/'), dot = lock_file.rfind(".profile_pwd");
+		if (dot != std::string::npos && slash != std::string::npos && dot > slash + 1)
+			protector = lock_file.substr(slash + 1, dot - slash - 1);
+	}
+	for (const auto& alias : Fox_Profile_Key_Aliases(user_id, protector)) {
 		for (size_t off : offsets) {
 			std::vector<uint8_t> iv(blob.begin() + off, blob.begin() + off + 12);
 			std::vector<uint8_t> ct(blob.begin() + off + 12, blob.end());
